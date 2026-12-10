@@ -351,7 +351,11 @@ void* epoll_main(void*) {
         if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
         uint32_t ready = epoll_events(k);
         if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
-        k.in_epoll = false;
+        // Not taken out of the set here: update_epoll(fd) below re-arms it in one EPOLL_CTL_MOD.
+        // A knote left out (in_epoll false) waits for the re-arm in produce(), which the owner's
+        // collect reaches only on the paths that come back through it, and a level-triggered one
+        // whose re-arm is missed never fires again: its queue shows no event although the
+        // descriptor is ready (Core Animation's run loop stops seeing input).
         if (k.kev.filter == EVFILT_SOCK) {
           if (!k.sock_connected) {
             bool failed = (events & (EPOLLERR | EPOLLHUP)) != 0;
