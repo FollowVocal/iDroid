@@ -483,6 +483,26 @@ index 0000000000000000000000000000000000000000..f8ade4557d1f1d95ffbc459c03516329
 +pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, i32> {
 +    Ok(call())
 +}
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 48d3e56a0b758748860648612faf195f29914136..f730c5bb1e4f81819c7d6789908726b00310c861 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1178,11 +1178,12 @@ pub enum Refusal {
+         slice: u32,
+     },
+     /// A render pass color attachment of a depth or stencil pixel format, a depth attachment of a
+-    /// format without depth, or a stencil attachment of a format without stencil.
++    /// format without depth, a stencil attachment of a format without stencil, or a color
++    /// attachment of a block-compressed format.
+     ///
+     /// Basis: metal-documented (a color attachment takes a color-renderable format, a depth
+-    /// attachment a format with depth and a stencil attachment a format with stencil; Metal's
+-    /// validation stops the descriptor).
++    /// attachment a format with depth and a stencil attachment a format with stencil, and no
++    /// block-compressed format is color-renderable; Metal's validation stops the descriptor).
+     AttachmentFormat {
+         /// The texture's pixel format.
+         pixel_format: PixelFormat,
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
 index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb914911353 100644
 --- a/crates/metal2vulkan-runtime/src/fill.rs
@@ -1002,10 +1022,26 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e37fafc256 100644
+index 45de8de36205079ee291d19411ce04e9ca03bf13..0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1093,6 +1093,14 @@ impl Pass {
+@@ -1048,6 +1048,15 @@ impl Pass {
+                     pixel_format: pf,
+                 }));
+             }
++            // A block-compressed format is not color-renderable: Metal takes a texture's
++            // render-target bit and fails the draw, and no Vulkan format of the kind has an
++            // attachment use, so a pass that attaches one is refused here rather than at the
++            // driver.
++            if formats::block_extent(pf).is_some() {
++                return Err(Error::Refused(Refusal::AttachmentFormat {
++                    pixel_format: pf,
++                }));
++            }
+             let attachment = texture.attachment(c.level, c.slice, Some(c.depth_plane), layers)?;
+             let resolve = match (
+                 resolving(c.store_action, c.resolve_texture.is_some())?,
+@@ -1093,6 +1102,14 @@ impl Pass {
                              .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
                      },
                  },
@@ -1020,7 +1056,7 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e3
                  LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
              };
              any_resolve |= resolve.is_some();
-@@ -1344,6 +1352,12 @@ impl Pass {
+@@ -1344,6 +1361,12 @@ impl Pass {
                      t.layout = vk::ImageLayout::GENERAL;
                  }
              }
@@ -1033,7 +1069,7 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e3
          }
          Ok(pass)
      }
-@@ -1556,6 +1570,20 @@ fn target(
+@@ -1556,6 +1579,20 @@ fn target(
      resolve: Option<Box<Resolve>>,
  ) -> Result<Target, Error> {
      let (load, store) = ops(load, store)?;
@@ -3317,7 +3353,7 @@ index f8632e0cf67da5ae82cfc133fc8d5f065e15300c..d62d4c4c650df4186c87041f8740161e
              let mut buffers = Buffers::new(&device);
              let out = buffers.of(&device, &[0u8; 32 * 16]);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..7c624cf0d607c5acab29e0c6939458fc15df3947 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..19008df47726ecfadcabc0bfa720691bd5550530 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2798,6 +2798,11 @@ struct Plan {
@@ -3417,7 +3453,18 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..7c624cf0d607c5acab29e0c6939458fc
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-@@ -4171,6 +4204,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4039,7 +4072,9 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+         .ok_or_else(|| gap(TextureFormatCause::Word))?
+         .0;
+     let profile = core.translator.profile();
+-    let render = usage.contains(TextureUsage::RENDER_TARGET);
++    // A block-compressed format takes no attachment usage (see formats::texture_usages), which
++    // also keeps its home layout the sampled one.
++    let render = usage.contains(TextureUsage::RENDER_TARGET) && formats::block_extent(pf).is_none();
+     let attachment_word = (render && !multisampled(d.texture_type))
+         .then(|| WordAttachment::of(pf, profile))
+         .flatten();
+@@ -4171,6 +4206,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -3425,7 +3472,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..7c624cf0d607c5acab29e0c6939458fc
      })
  }
  
-@@ -8306,7 +8340,9 @@ impl Buffer {
+@@ -8306,7 +8342,9 @@ impl Buffer {
      /// [`Buffer::new_texture`] makes over the buffer of the plane's own format (`R16Unorm` and
      /// `RG16Unorm`, or `R8Unorm` and `RG8Unorm`) at the plane's
      /// place, in place where the device's linear image takes it and the counted copy elsewhere,
@@ -3436,7 +3483,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..7c624cf0d607c5acab29e0c6939458fc
      /// [`Texture::gpu_resource_id`]'s word carries the range and matrix
      /// (`TextureWord::of_ycbcr`). Its luma plane's view is its element of set 1's sampled-image
      /// array and its chroma plane's its element of the second-plane array, which a function
-@@ -8327,9 +8363,9 @@ impl Buffer {
+@@ -8327,9 +8365,9 @@ impl Buffer {
      /// or a pass renders is [`Gap::TextureView`] of [`TextureViewKind::SecondPlane`].
      ///
      /// Err: [`Gap::TextureFormat`] for a format not held as its planes; [`Gap::YCbCrPlanes`] on a
@@ -3449,7 +3496,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..7c624cf0d607c5acab29e0c6939458fc
      /// sample and slice, and for `RGB10A8_2P_XR10` with `ShaderWrite` usage (Metal's unknown usage
      /// included); for `RGB10A8_2P_XR10`, what [`Device::new_texture`] answers of a texture of the
      /// format ([`Gap::TwoPlaneUse`] among them); and what [`Buffer::new_texture`] answers of
-@@ -8341,7 +8377,7 @@ impl Buffer {
+@@ -8341,7 +8379,7 @@ impl Buffer {
          planes: [(u64, u64); 2],
          (range, matrix): (YCbCrRange, YCbCrMatrix),
      ) -> Result<Texture, Error> {
@@ -3458,7 +3505,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..7c624cf0d607c5acab29e0c6939458fc
          let pf = d.pixel_format;
          if formats::second_plane(pf).is_some() {
              return self.over_two_planes(&d, index, planes);
-@@ -8366,11 +8402,28 @@ impl Buffer {
+@@ -8366,11 +8404,28 @@ impl Buffer {
          if !device.core().translator.profile().second_planes() {
              return planes_gap(YCbCrPlanesGap::SecondPlaneArray);
          }
@@ -4233,6 +4280,22 @@ index 60005d6d89564f2b413c891ec3010422f256547b..a450cced07efa278e5b8469660792e47
              (None, None, None) => color_write::round(cx, fb, color, o.link.form, part)?,
          },
          None => part,
+diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
+index e37456c7f49e0433ad46ecb2e226365716e09340..ed5689358ebf73b4d466f993cf4363b14bcbf759 100644
+--- a/crates/metal2vulkan/src/metal/format/mod.rs
++++ b/crates/metal2vulkan/src/metal/format/mod.rs
+@@ -2709,7 +2709,10 @@ pub fn texture_usages(pf: PixelFormat, usage: TextureUsage) -> BTreeSet<FormatUs
+     if usage.contains(TextureUsage::SHADER_READ) {
+         out.insert(FormatUsage::SampledImage);
+     }
+-    if usage.contains(TextureUsage::RENDER_TARGET) {
++    // A block-compressed format is never an attachment: Metal takes the descriptor's render-target
++    // bit and fails a draw if one ever renders to it, so the bit costs nothing there — but no
++    // compressed format has a colour-attachment use, and asking for one refuses the whole texture.
++    if usage.contains(TextureUsage::RENDER_TARGET) && block_extent(pf).is_none() {
+         out.insert(if is_depth_stencil(pf) {
+             FormatUsage::DepthStencilAttachment
+         } else {
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
 index b0442871f8940bf56406a778f6d67c915886fa72..8471786908121febf6a79b5f3e687f405cbb84f1 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
