@@ -63,6 +63,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <atomic>
 #include <condition_variable>
 #include <map>
@@ -242,6 +243,15 @@ void store32(volatile uint8_t* p, uint32_t v) {
   __atomic_store_n(reinterpret_cast<volatile uint32_t*>(p), v, __ATOMIC_SEQ_CST);
 }
 
+// The clock the completion records' gpu_start_ns/gpu_end_ns are taken on (reims-vgpu's
+// clock::now_ns, CLOCK_MONOTONIC_RAW): the two ends of a latency have to share a clock, or the
+// difference is between clocks, not between events.
+static uint64_t raw_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
 constexpr uint64_t kProducer = offsetof(RgfxRingHeader, producer);
 constexpr uint64_t kConsumer = offsetof(RgfxRingHeader, consumer);
 constexpr uint64_t kConsumerIdle = offsetof(RgfxRingHeader, consumer_idle);
@@ -313,6 +323,11 @@ struct Client {
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
+  // The delivery of completions, as the record's own times say: from the GPU ending a command
+  // buffer to this process reading its completion record. 1 ms buckets to 255, the rest in the
+  // last one: the distribution says whether the wait is the GPU or the delivery.
+  uint64_t lat_ms[256] = {};
+  uint64_t lat_count = 0, lat_sum_ms = 0, lat_max_ms = 0, lat_run_ns = 0, lat_first_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
   std::chrono::steady_clock::time_point calls_since;
@@ -1967,8 +1982,11 @@ class Host {
           moved = true;
         }
         RgfxCbComplete done;
-        if (g_verbose && words[1] >= sizeof done) {
+        if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
+        }
+        if (g_verbose && words[1] >= sizeof done) {
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
@@ -2223,6 +2241,41 @@ class Host {
       at += words[1];
     }
     q.posted_seen = producer;
+  }
+
+  // A completion's delivery: from the GPU's end of a command buffer (the record's own time) to
+  // this look at its record, both on raw_now_ns's clock. 1 ms buckets; the line is printed once a
+  // second of observations. Costs a clock read and an array increment per completion, and changes
+  // no wait, poll or present.
+  void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
+    if (!end_ns || end_ns < start_ns) return;
+    const uint64_t now = raw_now_ns();
+    if (now < end_ns) return;
+    const uint64_t gap_ms = (now - end_ns) / 1000000ull;
+    ++c.lat_count;
+    c.lat_sum_ms += gap_ms;
+    if (gap_ms > c.lat_max_ms) c.lat_max_ms = gap_ms;
+    ++c.lat_ms[gap_ms < 255 ? gap_ms : 255];
+    c.lat_run_ns += end_ns - start_ns;
+    if (!c.lat_first_ns) c.lat_first_ns = now;
+    if (now - c.lat_first_ns < 1000000000ull) return;
+    uint64_t p50 = 0, p95 = 0, p99 = 0, seen = 0;
+    const uint64_t want50 = c.lat_count / 2, want95 = c.lat_count * 95 / 100, want99 = c.lat_count * 99 / 100;
+    for (int i = 0; i < 256; ++i) {
+      seen += c.lat_ms[i];
+      if (!p50 && seen >= want50) p50 = i;
+      if (!p95 && seen >= want95) p95 = i;
+      if (!p99 && seen >= want99) p99 = i;
+    }
+    say("delivery: %s: %llu completions, the GPU ran %.1f ms of them, seen %.1f s after the GPU ended: "
+        "p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
+        c.name.c_str(), (unsigned long long)c.lat_count, c.lat_run_ns / 1e6,
+        (now - c.lat_first_ns) / 1e9, (unsigned long long)p50, (unsigned long long)p95,
+        (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
+        (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1)));
+    c.lat_first_ns = now;
+    memset(c.lat_ms, 0, sizeof c.lat_ms);
+    c.lat_count = c.lat_sum_ms = c.lat_max_ms = c.lat_run_ns = 0;
   }
 
   // -v: once a second while a client's command buffers complete, how many did and how long
