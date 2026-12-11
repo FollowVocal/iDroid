@@ -3,38 +3,33 @@ From: suiyuan <69583108+FollowVocal@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 19:13:45 +0800
 Subject: [PATCH] A compressed texture takes no attachment usage, and a pass
  refuses one
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
 
 A game that keeps its art in compressed formats makes its textures with Metal's
 ShaderRead | RenderTarget usage: Metal takes the render-target bit and fails the draw if one ever
 renders to it, so the bit costs nothing there. The runtime turned it into a Vulkan
 COLOR_ATTACHMENT usage in two places, and no block-compressed format is an attachment, so the
-whole texture was refused ("no texture of ASTC6x6LDR is made on this device ... cause
-FormatQuery") before a single draw.
+whole texture was refused before a single draw.
 
-Both places now leave a block-compressed format without an attachment usage:
-`formats::texture_usages` does not map RENDER_TARGET for one, and `form()` reads `render` as
-false for one, which also keeps its home layout the sampled one.
+Both places now leave a block-compressed format without an attachment usage: formats::texture_usages
+does not map RENDER_TARGET for one, and form() reads render as false for one, which also keeps its
+home layout the sampled one.
 
-With that a compressed texture exists that a pass could now try to attach, which Vulkan has no
-use for either, so `pass` refuses a colour attachment of a block-compressed format in its
-descriptor validation — the same refusal a depth format as a colour attachment gets — rather than
-letting the driver answer nothing.
+With that a compressed texture exists that a pass could now try to attach, which Vulkan has no use
+for either, so pass's descriptor validation refuses a colour attachment of a block-compressed
+format - the refusal a depth format as a colour attachment already got - rather than letting the
+driver answer nothing.
 
-No extent is rounded: the image-format query does not take an extent, and moving the image edge
-past the descriptor would break the copy contract place() and buffer_image_copy() keep.
-
-iDroid: #374
-Upstream-Status: Pending
-Signed-off-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+The change edits the runtime's sources, which the validation crate guards, and changes what a run
+does - a compressed texture is made where it was refused - so runtime-sources.sha256 follows it and
+RUNTIME_VERSION moves from 2596 to 2597.
 ---
- crates/metal2vulkan-runtime/src/error.rs    | 7 ++++---
- crates/metal2vulkan-runtime/src/pass.rs     | 9 +++++++++
- crates/metal2vulkan-runtime/src/texture.rs  | 4 +++-
- crates/metal2vulkan/src/metal/format/mod.rs | 5 ++++-
- 4 files changed, 20 insertions(+), 5 deletions(-)
+ crates/metal2vulkan-runtime/src/error.rs              | 7 ++++---
+ crates/metal2vulkan-runtime/src/pass.rs               | 9 +++++++++
+ crates/metal2vulkan-runtime/src/texture.rs            | 4 +++-
+ crates/metal2vulkan-validation/runtime-sources.sha256 | 2 +-
+ crates/metal2vulkan/src/cache/mod.rs                  | 2 +-
+ crates/metal2vulkan/src/metal/format/mod.rs           | 5 ++++-
+ 6 files changed, 22 insertions(+), 7 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
 index 48d3e56a0b758748860648612faf195f29914136..f730c5bb1e4f81819c7d6789908726b00310c861 100644
@@ -91,6 +86,26 @@ index 0aafd357736cd34855eaae638bd9ffc03252315c..df43035c013f220fcd65efcef81ed03b
      let attachment_word = (render && !multisampled(d.texture_type))
          .then(|| WordAttachment::of(pf, profile))
          .flatten();
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index 3ce0f37c60ca401a25f5a4060026ee851fe674f2..6e2357824bd091613709ca5f0ea19196391a720d 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-afa2b5e30482e1b5e75870c93cb3ef1301c02c4293d5d5a6f2c115df560a886c
++c081298c75d101a9afabe6f6cb24bf825a7bbca41665f7a3b1cb11f8e4577eb0
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 5269245cf2d8f44cc3795fb87933964fd00ce529..aaecfd09ec0f1cb0ef4857e9a3bed441965c2cab 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 625;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2596;
++pub const RUNTIME_VERSION: u32 = 2597;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
 index e37456c7f49e0433ad46ecb2e226365716e09340..ed5689358ebf73b4d466f993cf4363b14bcbf759 100644
 --- a/crates/metal2vulkan/src/metal/format/mod.rs
