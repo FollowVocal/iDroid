@@ -72,7 +72,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -321,9 +320,6 @@ struct Client {
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
-  // The command buffers this client posted in parts (RGFX_CMD_COMMAND_BUFFER_PART), whose
-  // completion's gpu_end_ns is the parts' GPU time summed: a delivery measured from it is a bound.
-  std::unordered_set<uint64_t> split_cbs;
   std::vector<Queue> queues;
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
@@ -1991,9 +1987,7 @@ class Host {
         RgfxCbComplete done;
         if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
-          // A buffer posted in parts has no final part's end in its record: count its GPU time,
-          // not a delivery measured from the summed one (wire.rs, RgfxCbComplete).
-          if (!c.split_cbs.erase(done.cb_obj_id)) note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
+          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
         }
         if (g_verbose && words[1] >= sizeof done) {
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
@@ -2047,14 +2041,6 @@ class Host {
         memcpy(&mh, rec_ptr->data(), sizeof mh);
         seqno = mh.seqno;
         whole = true;
-      } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_PART && words[1] >= sizeof(RgfxCommandBufferPart)) {
-        RgfxCommandBufferPart part;
-        memcpy(&part, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof part);
-        seqno = part.header.seqno;
-        if (c.split_cbs.size() > 16384) c.split_cbs.clear();
-        c.split_cbs.insert(part.cb_obj_id);
-        at += words[1];
-        continue;
       } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_IN_REGION && words[1] >= sizeof(RgfxCommandBufferInRegion)) {
         RgfxCommandBufferInRegion ref;
         memcpy(&ref, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof ref);
@@ -2265,9 +2251,11 @@ class Host {
   // a second of observations. Costs a clock read and an array increment per completion, and changes
   // no wait, poll or present.
   //
-  // A command buffer committed in parts has no final part's end in its record (gpu_end_ns is the
-  // parts' GPU time summed, wire.rs RgfxCbComplete), so note_posted marks it when it passes and its
-  // completion counts its GPU time without a delivery: no gap between the parts is reported as one.
+  // The gap is an upper bound, not the delivery itself: the decoder splits a command buffer between
+  // encoders by itself (reims-vgpu's decode/split.rs), and the record's end falls before the last
+  // part's own end by the GPU's waits between parts (wire.rs RgfxCbComplete), so a gap measured
+  // from it counts those waits too. The host cannot tell such a buffer apart: it does not offer
+  // RGFX_FEATURE_CB_PARTS, so no RGFX_CMD_COMMAND_BUFFER_PART reaches it.
   void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!end_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
@@ -2293,8 +2281,9 @@ class Host {
       if (!got95 && seen >= want95) { p95 = static_cast<uint64_t>(i); got95 = true; }
       if (!got99 && seen >= want99) { p99 = static_cast<uint64_t>(i); got99 = true; }
     }
-    say("delivery: %s: %llu completions over a %.1f s window, the GPU ran %.1f ms of them, each seen "
-        "this long after the GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
+    say("delivery (an upper bound: a buffer split between encoders counts its later parts): %s: %llu "
+        "completions over a %.1f s window, the GPU ran %.1f ms of them, each seen this long after the "
+        "GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
         c.name.c_str(), (unsigned long long)c.lat_count, (now - c.lat_first_ns) / 1e9,
         c.lat_run_ns / 1e6, (unsigned long long)p50, (unsigned long long)p95,
         (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
