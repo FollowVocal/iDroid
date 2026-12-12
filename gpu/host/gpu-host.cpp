@@ -243,12 +243,13 @@ void store32(volatile uint8_t* p, uint32_t v) {
   __atomic_store_n(reinterpret_cast<volatile uint32_t*>(p), v, __ATOMIC_SEQ_CST);
 }
 
-// The clock the completion records' gpu_start_ns/gpu_end_ns are taken on (reims-vgpu's
-// clock::now_ns, CLOCK_MONOTONIC_RAW): the two ends of a latency have to share a clock, or the
-// difference is between clocks, not between events.
-static uint64_t raw_now_ns() {
+// The clock the completion records' gpu_start_ns/gpu_end_ns are taken on: metal2vulkan's runtime
+// counts CLOCK_MONOTONIC outside macOS (metal2vulkan-runtime's times.rs, and reims-vgpu's
+// clock/runtime.rs, Domain::Monotonic), so the third time of a latency has to be read on that clock
+// too. CLOCK_MONOTONIC_RAW here would measure the NTP slew between the two as well as the delay.
+static uint64_t record_now_ns() {
   struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
@@ -2249,7 +2250,7 @@ class Host {
   // no wait, poll or present.
   void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!end_ns || end_ns < start_ns) return;
-    const uint64_t now = raw_now_ns();
+    const uint64_t now = record_now_ns();
     if (now < end_ns) return;
     const uint64_t gap_ms = (now - end_ns) / 1000000ull;
     ++c.lat_count;
@@ -2259,16 +2260,21 @@ class Host {
     c.lat_run_ns += end_ns - start_ns;
     if (!c.lat_first_ns) c.lat_first_ns = now;
     if (now - c.lat_first_ns < 1000000000ull) return;
+    // A ceiling rank, so that a percentile of a small sample is a bucket that holds a sample (p50 of
+    // one is that one), and a flag each so bucket 0 - under a millisecond - is reported as 0 rather
+    // than read as "not found".
+    auto rank = [](uint64_t n, uint64_t p) { return (n * p + 99) / 100; };
+    const uint64_t want50 = rank(c.lat_count, 50), want95 = rank(c.lat_count, 95), want99 = rank(c.lat_count, 99);
     uint64_t p50 = 0, p95 = 0, p99 = 0, seen = 0;
-    const uint64_t want50 = c.lat_count / 2, want95 = c.lat_count * 95 / 100, want99 = c.lat_count * 99 / 100;
+    bool got50 = false, got95 = false, got99 = false;
     for (int i = 0; i < 256; ++i) {
       seen += c.lat_ms[i];
-      if (!p50 && seen >= want50) p50 = i;
-      if (!p95 && seen >= want95) p95 = i;
-      if (!p99 && seen >= want99) p99 = i;
+      if (!got50 && seen >= want50) { p50 = static_cast<uint64_t>(i); got50 = true; }
+      if (!got95 && seen >= want95) { p95 = static_cast<uint64_t>(i); got95 = true; }
+      if (!got99 && seen >= want99) { p99 = static_cast<uint64_t>(i); got99 = true; }
     }
-    say("delivery: %s: %llu completions, the GPU ran %.1f ms of them, seen %.1f s after the GPU ended: "
-        "p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
+    say("delivery: %s: %llu completions over a %.1f s window, the GPU ran %.1f ms of them, each seen "
+        "this long after the GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
         c.name.c_str(), (unsigned long long)c.lat_count, c.lat_run_ns / 1e6,
         (now - c.lat_first_ns) / 1e9, (unsigned long long)p50, (unsigned long long)p95,
         (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
