@@ -72,6 +72,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -320,6 +321,9 @@ struct Client {
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
+  // The command buffers this client posted in parts (RGFX_CMD_COMMAND_BUFFER_PART), whose
+  // completion's gpu_end_ns is the parts' GPU time summed: a delivery measured from it is a bound.
+  std::unordered_set<uint64_t> split_cbs;
   std::vector<Queue> queues;
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
@@ -1987,7 +1991,9 @@ class Host {
         RgfxCbComplete done;
         if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
-          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
+          // A buffer posted in parts has no final part's end in its record: count its GPU time,
+          // not a delivery measured from the summed one (wire.rs, RgfxCbComplete).
+          if (!c.split_cbs.erase(done.cb_obj_id)) note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
         }
         if (g_verbose && words[1] >= sizeof done) {
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
@@ -2041,6 +2047,14 @@ class Host {
         memcpy(&mh, rec_ptr->data(), sizeof mh);
         seqno = mh.seqno;
         whole = true;
+      } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_PART && words[1] >= sizeof(RgfxCommandBufferPart)) {
+        RgfxCommandBufferPart part;
+        memcpy(&part, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof part);
+        seqno = part.header.seqno;
+        if (c.split_cbs.size() > 16384) c.split_cbs.clear();
+        c.split_cbs.insert(part.cb_obj_id);
+        at += words[1];
+        continue;
       } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_IN_REGION && words[1] >= sizeof(RgfxCommandBufferInRegion)) {
         RgfxCommandBufferInRegion ref;
         memcpy(&ref, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof ref);
@@ -2251,10 +2265,9 @@ class Host {
   // a second of observations. Costs a clock read and an array increment per completion, and changes
   // no wait, poll or present.
   //
-  // For a command buffer committed in parts the record's gpu_end_ns is the parts' GPU time summed,
-  // which is no later than the last part's end (wire.rs, RgfxCbComplete); the host is not told the
-  // parts (no RGFX_CMD_COMMAND_BUFFER_PART reaches it), so the gap such a completion reports is an
-  // upper bound on its delivery, not the delivery itself.
+  // A command buffer committed in parts has no final part's end in its record (gpu_end_ns is the
+  // parts' GPU time summed, wire.rs RgfxCbComplete), so note_posted marks it when it passes and its
+  // completion counts its GPU time without a delivery: no gap between the parts is reported as one.
   void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!end_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
