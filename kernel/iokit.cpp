@@ -1291,11 +1291,11 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
-  if (!by_host && g_front.picture.format == hostlink::Picture::Format::Bgr10Xr) {
-    bool drawn = false;
-    on_host = gpu::present_surface(surface_id, &drawn, since_ns, period_ns) && drawn;
-  }
+  const bool xr10 = g_front.picture.format == hostlink::Picture::Format::Bgr10Xr;
+  bool drawn = false;
+  const bool on_host = (by_host || xr10) &&
+      gpu::present_surface(surface_id, &drawn, since_ns, period_ns) && (!xr10 || drawn);
+  if (copied) *copied = drawn;
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1319,6 +1319,7 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
+  bool replaceable = false;  // macOS swap with no event obligations
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -1435,12 +1436,17 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
+  const bool has_events = !swap.waits.empty() || !swap.signals.empty();
+  // macOS's compositor does not attach events to every GPU swap. It still must be
+  // able to start the next frame while the display thread waits for Android.
+  swap.replaceable = identity::mac() && gpu::present() && swap.surface && !has_events;
+  swap.queued_ns = frames_now_ns();
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
-    if (swap.waits.empty() && swap.signals.empty()) {
+    if (!has_events && !swap.replaceable) {
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (swap.surface) present(swap.id, swap.surface, false, nullptr, swap.queued_ns);
       return;
     }
     g_swaps.clear();
@@ -1448,14 +1454,18 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (swap.surface) present(swap.id, swap.surface, false, nullptr, swap.queued_ns);
       return;
     }
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  swap.queued_ns = frames_now_ns();
-  g_swaps.push_back(std::move(swap));
+  // Keep the newest eventless frame. Never skip a swap that carries an event
+  // or replace a panel power transition.
+  if (swap.replaceable && !g_swaps.empty() && g_swaps.back().replaceable)
+    g_swaps.back() = std::move(swap);
+  else
+    g_swaps.push_back(std::move(swap));
   g_swaps_changed.notify_all();
 }
 
