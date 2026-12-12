@@ -244,9 +244,11 @@ void store32(volatile uint8_t* p, uint32_t v) {
 }
 
 // The clock the completion records' gpu_start_ns/gpu_end_ns are taken on: metal2vulkan's runtime
-// counts CLOCK_MONOTONIC outside macOS (metal2vulkan-runtime's times.rs, and reims-vgpu's
-// clock/runtime.rs, Domain::Monotonic), so the third time of a latency has to be read on that clock
-// too. CLOCK_MONOTONIC_RAW here would measure the NTP slew between the two as well as the delay.
+// counts CLOCK_MONOTONIC on Android, and the pinned reims-vgpu forwards those times unchanged
+// (Domain::Device - an offset between the clocks leaves a run's length as it is), so the third time
+// of a latency is read on CLOCK_MONOTONIC too. CLOCK_MONOTONIC_RAW here would measure the NTP slew
+// between the two clocks as well as the delay, which is the one thing this line exists to tell
+// apart.
 static uint64_t record_now_ns() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2275,8 +2277,8 @@ class Host {
     }
     say("delivery: %s: %llu completions over a %.1f s window, the GPU ran %.1f ms of them, each seen "
         "this long after the GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
-        c.name.c_str(), (unsigned long long)c.lat_count, c.lat_run_ns / 1e6,
-        (now - c.lat_first_ns) / 1e9, (unsigned long long)p50, (unsigned long long)p95,
+        c.name.c_str(), (unsigned long long)c.lat_count, (now - c.lat_first_ns) / 1e9,
+        c.lat_run_ns / 1e6, (unsigned long long)p50, (unsigned long long)p95,
         (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
         (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1)));
     c.lat_first_ns = now;
