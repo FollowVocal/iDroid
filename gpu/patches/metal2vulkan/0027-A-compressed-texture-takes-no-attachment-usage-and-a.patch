@@ -21,7 +21,7 @@ driver answer nothing.
 
 The change edits the runtime's sources, which the validation crate guards, and changes what a run
 does - a compressed texture is made where it was refused - so runtime-sources.sha256 follows it and
-RUNTIME_VERSION moves from 2596 to 2597.
+RUNTIME_VERSION moves from 2598 to 2599.
 ---
  crates/metal2vulkan-runtime/src/error.rs              | 7 ++++---
  crates/metal2vulkan-runtime/src/pass.rs               | 9 +++++++++
@@ -87,30 +87,30 @@ index 0aafd357736cd34855eaae638bd9ffc03252315c..df43035c013f220fcd65efcef81ed03b
          .then(|| WordAttachment::of(pf, profile))
          .flatten();
 diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
-index 3ce0f37c60ca401a25f5a4060026ee851fe674f2..6e2357824bd091613709ca5f0ea19196391a720d 100644
+index 0f38fda92de7c5e1786aac283336474d077aad1d..5e9dbabcb90a4683e7dcfb8f1a7209e7de98fd5b 100644
 --- a/crates/metal2vulkan-validation/runtime-sources.sha256
 +++ b/crates/metal2vulkan-validation/runtime-sources.sha256
 @@ -1 +1 @@
--afa2b5e30482e1b5e75870c93cb3ef1301c02c4293d5d5a6f2c115df560a886c
-+c081298c75d101a9afabe6f6cb24bf825a7bbca41665f7a3b1cb11f8e4577eb0
+-ba91ccd524ba5d8266535a2aa101022eaaa89281409301227b6ae8b869f3db2f
++b9f5af91cbd2cc968970387fa276ff6ca31478c80aae80d91c82fba0c1c6c593
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 5269245cf2d8f44cc3795fb87933964fd00ce529..aaecfd09ec0f1cb0ef4857e9a3bed441965c2cab 100644
+index d8a7b13003d451f9c776980f2efc6a552b959fc2..8bd349e0dcc7ede75832ea154a37ca2dceb89696 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 625;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2596;
-+pub const RUNTIME_VERSION: u32 = 2597;
+-pub const RUNTIME_VERSION: u32 = 2598;
++pub const RUNTIME_VERSION: u32 = 2599;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
-index e37456c7f49e0433ad46ecb2e226365716e09340..ed5689358ebf73b4d466f993cf4363b14bcbf759 100644
+index bf5b64f9b83f713688e6e7b3b790fa0dabfdca6a..b5df6cb595b5457e84af2bed0aaf70c3514c0dd3 100644
 --- a/crates/metal2vulkan/src/metal/format/mod.rs
 +++ b/crates/metal2vulkan/src/metal/format/mod.rs
-@@ -2709,7 +2709,10 @@ pub fn texture_usages(pf: PixelFormat, usage: TextureUsage) -> BTreeSet<FormatUs
+@@ -2734,7 +2734,10 @@ pub fn texture_usages(pf: PixelFormat, usage: TextureUsage) -> BTreeSet<FormatUs
      if usage.contains(TextureUsage::SHADER_READ) {
          out.insert(FormatUsage::SampledImage);
      }
