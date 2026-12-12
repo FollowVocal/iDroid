@@ -2247,9 +2247,14 @@ class Host {
   }
 
   // A completion's delivery: from the GPU's end of a command buffer (the record's own time) to
-  // this look at its record, both on raw_now_ns's clock. 1 ms buckets; the line is printed once a
-  // second of observations. Costs a clock read and an array increment per completion, and changes
+  // this look at its record, both on record_now_ns's clock. 1 ms buckets; the line is printed once
+  // a second of observations. Costs a clock read and an array increment per completion, and changes
   // no wait, poll or present.
+  //
+  // For a command buffer committed in parts the record's gpu_end_ns is the parts' GPU time summed,
+  // which is no later than the last part's end (wire.rs, RgfxCbComplete); the host is not told the
+  // parts (no RGFX_CMD_COMMAND_BUFFER_PART reaches it), so the gap such a completion reports is an
+  // upper bound on its delivery, not the delivery itself.
   void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!end_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
